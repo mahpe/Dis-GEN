@@ -16,7 +16,7 @@ latent_dim = 256
 
 [loss_weights]
 kl = 1.0
-element = 1000
+element = 2000
 wyckoff_letter = 1.0
 wyckoff_multiplier = 1.0
 frac_coords = 1.0
