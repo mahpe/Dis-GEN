@@ -75,19 +75,26 @@ def vae_loss_function(model_output, x, y, coeffs,verbose=False):
         #element_loss_i.append(torch.sum(F.kl_div(F.log_softmax(decoded_element[:,i,:],dim=1), x[:,i,:101],reduction='none'),dim=1)) # KL divergence loss with sum reduction
 
         # Wyckoff sites reconstruction loss. Cross entropy loss
-        wyckoff_site_loss_i.append(F.cross_entropy(decoded_wyckoff_letter[:,i,:], x[:,i,-27:],reduction='none'))
+        target_wyckoff = torch.argmax(x[:, i, -27:], dim=1)
+        wyckoff_site_loss_i.append( F.cross_entropy(decoded_wyckoff_letter[:, i, :], target_wyckoff, reduction='none') )
+        # Old 
+        #wyckoff_site_loss_i.append(F.cross_entropy(decoded_wyckoff_letter[:,i,:], x[:,i,-27:],reduction='none'))
+        
         #wyckoff_site_loss_i.append(torch.mean(torch.square(decoded_wyckoff_letter[:,i,:], x[:,i,-27:]),dim=1)) # MSE between the softmax distribution and the true distribution)
         #wyckoff_site_loss_i.append(torch.square(torch.argmax(decoded_wyckoff_letter[:,i,:],dim=1) - torch.argmax(x[:,i,-27:],dim=1) ) ) # MSE between the softmax distribution and the true distribution)
 
 
         # Wyckoof multiplier loss. Cross entropy loss
-        wyckoff_multiplier_loss_i.append(F.cross_entropy(decoded_wyckoff_multiplier[:,i,:], x[:,i,101:-31],reduction='none',))
+        target_mult = torch.argmax(x[:, i, 101:-31], dim=1)
+        wyckoff_multiplier_loss_i.append(F.cross_entropy(decoded_wyckoff_multiplier[:, i, :], target_mult, reduction='none'))
+        # Old
+        #wyckoff_multiplier_loss_i.append(F.cross_entropy(decoded_wyckoff_multiplier[:,i,:], x[:,i,101:-31],reduction='none',))
         
         # Disordered site loss. Cross entropy loss
         #disordered_site_loss_i.append(torch.square(decoded_disordered_site[:,i,0] - x[:,i,-31]) )
         #print(x[:,i,-31][:,None], decoded_disordered_site[:,i,:])
         disordered_site_loss_i.append(F.binary_cross_entropy_with_logits(decoded_disordered_site[:,i,0], x[:,i,-31],reduction='none'))
-#        print(decoded_disordered_site[:,i,:].t().shape,x[:,i,-31][None,:].shape)
+        #print(decoded_disordered_site[:,i,:].t().shape,x[:,i,-31][None,:].shape)
         #print(F.binary_cross_entropy_with_logits(decoded_disordered_site[:,i,0], x[:,i,-31],reduction='none'))
 
     # Element loss
@@ -123,7 +130,11 @@ def vae_loss_function(model_output, x, y, coeffs,verbose=False):
         print('Disordered Site Loss:',disordered_site_loss.shape)
     
     # Fractional coordinates reconstruction loss. Mean squared error loss
-    frac_coords_loss_i = torch.mean(torch.square(decoded_frac_coords - x[:,:,-30:-27]),dim=2) # mse over the wyckoff sites 
+    diff = torch.abs(decoded_frac_coords - x[:, :, -30:-27])
+    wrapped_diff = torch.minimum(diff, 1.0 - diff)
+    frac_coords_loss_i = torch.mean(wrapped_diff ** 2, dim=2)
+    # OLD
+    #frac_coords_loss_i = torch.mean(torch.square(decoded_frac_coords - x[:,:,-30:-27]),dim=2) # mse over the wyckoff sites 
     frac_coords_loss_j = torch.sum(frac_coords_loss_i,dim=1) # sum over the fractional coordinates
     frac_coords_loss = torch.mean(frac_coords_loss_j) # mean over the batch
     losses['frac_coords'] = frac_coords_loss
@@ -133,7 +144,10 @@ def vae_loss_function(model_output, x, y, coeffs,verbose=False):
 
     #### Reconstruction loss crystal features ####
     # Space group loss. Cross entropy loss
-    space_group_loss_i = F.cross_entropy(decoded_sg, y[:,6:],reduce=False)
+    target_sg = torch.argmax(y[:, 6:], dim=1)
+    space_group_loss_i = F.cross_entropy(decoded_sg, target_sg, reduction='none')
+    # OLD
+    #space_group_loss_i = F.cross_entropy(decoded_sg, y[:,6:],reduce=False)
     space_group_loss = torch.mean(space_group_loss_i) # mean over the batch
     losses['space_group'] = space_group_loss
     if verbose:

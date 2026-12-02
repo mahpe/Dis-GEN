@@ -6,9 +6,9 @@ requires = [
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "Dis-CSP"
+name = "Dis-GEN"
 version = "1.0.0"
-authors = [{name = "Martin Hoffmann Petersen", email = "mahpe@dtu.dk"}]
+authors = [{name = "Martin Hoffmann Petersen", email = "martin.petersen@ntu.edu.sg"}]
 description = "Representation of disordered inorganic crystal structures using Wyckoff sites and generation using VAE model."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -29,11 +29,25 @@ dependencies = [
     "scipy",
     "numpy",
     "toml",
+    "scikit-learn",
+    "matplotlib",
+    "tqdm",
+    "pyxtal",
+    "smact",
+    "SWORDlib @ git+https://github.com/YuyaoHuang330/SWORD.git",
+]
+
+[project.optional-dependencies]
+# Extra requirements only for the plotting notebooks (e.g. latent_space_plot.ipynb)
+# Install with: pip install ".[notebooks]"
+notebooks = [
+    "seaborn",
+    "jupyter",
 ]
 
 [project.urls]
-Source = "https://github.com/mahpe/Dis-CSP"
+Source = "https://github.com/mahpe/Dis-GEN"
 
 [tool.setuptools]
-packages = ["Dis-CSP"]
+packages = ["dis_gen"]
 

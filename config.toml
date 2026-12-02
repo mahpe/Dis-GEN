@@ -1,13 +1,29 @@
+# Training configuration for train.py (values here are used unless given on the command line,
+# e.g. `python train.py --epochs 10`). Paths are relative to the directory train.py is run from.
+#
+# Datasets (created with crystal_rep.py). Uncomment one of the three blocks.
 
-output_dir = 'ICSD_dis_site_lowlr'
-dataset_atomic = '/home/energy/mahpe/Published_code/Dis-gen/New_atomic_features_icsd_all_new.npy'
-dataset_crystal = '/home/energy/mahpe/Published_code/Dis-gen/New_crystal_features_icsd_all_new.npy'
+# Disordered structures only
+output_dir = 'all_ICSD_disordered'
+dataset_atomic = 'data/atomic_features_icsd_all_disordered.npy'
+dataset_crystal = 'data/crystal_features_icsd_all_disordered.npy'
+
+# Ordered and disordered structures
+#output_dir = 'all_ICSD_ordered_disordered'
+#dataset_atomic = 'data/atomic_features_icsd_all_ordered_disordered.npy'
+#dataset_crystal = 'data/crystal_features_icsd_all_ordered_disordered.npy'
+
+# Ordered and disordered structures without the Zn-V-O chemical space
+#output_dir = 'all_ICSD_ordered_disordered_NO_ZnVO'
+#dataset_atomic = 'data/atomic_features_icsd_all_ordered_disordered_NO_ZnVO.npy'
+#dataset_crystal = 'data/crystal_features_icsd_all_ordered_disordered_NO_ZnVO.npy'
+
 test_ratio = 0.2
 val_ratio = 0.1
-batch_size = 64
+batch_size = 32
 log_step = 1
-lr = 0.00005
-epochs = 2500
+lr = 0.001
+epochs = 500 #2500
 
 kernel = [5,3,2]
 stride = [2,3,2]
@@ -15,13 +31,11 @@ max_filter = 16
 latent_dim = 256
 
 [loss_weights]
-kl = 1.0
-element = 2000
-wyckoff_letter = 1.0
-wyckoff_multiplier = 1.0
-frac_coords = 1.0
-space_group = 10.0
+kl = 0.02
+element = 1000.0
+wyckoff_letter = 1
+wyckoff_multiplier = 1
+frac_coords = 1
+space_group = 10
 lattice = 3.0
-disordered_site = 0.1
-
-
+disordered_site = 1.0

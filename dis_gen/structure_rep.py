@@ -2,9 +2,8 @@ from pymatgen.core import Structure
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 from pymatgen.core import Structure
 from typing import List, Tuple
-import re, json
+import re, json, os
 import numpy as np
-from keras.utils import to_categorical
 
 class Crystal_representation:
     def __init__(
@@ -82,7 +81,8 @@ class Crystal_representation:
         self.total_wyckoff_dict = []
         count = 0 
         for pymatgen_struc in self.pymatgen_list:
-            #print('Structure:',pymatgen_struc.composition.reduced_formula,count)
+            #if self.verbose:
+            print('Structure:',pymatgen_struc.composition.reduced_formula,count)
             count += 1
             # Symmetrize the structure
             strc_symmetry, spacegroup = self.symmetrize_symmetrized_structure(pymatgen_struc)
@@ -210,7 +210,10 @@ class Crystal_representation:
         """
         
         # Load the cgcnn embedding
+        # data/atom_init.json: looked up in the current directory first, then next to the dis_gen package (repository root)
         elem_embedding_file = 'data/atom_init.json'
+        if not os.path.exists(elem_embedding_file):
+            elem_embedding_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'atom_init.json')
         with open(elem_embedding_file) as f:
             elem_embedding = json.load(f)
         self.elem_embedding = {int(key): value for key, value
@@ -222,7 +225,7 @@ class Crystal_representation:
         self.feat_cgcnn = np.array(feat_cgcnn)
                 
         # Elemental categorical features with 1 element extra for nothingness
-        self.E_v = to_categorical(np.arange(0, self.feat_cgcnn.shape[0]+1, 1))
+        self.E_v = np.eye(self.feat_cgcnn.shape[0]+1, dtype=np.float32)  # one-hot (identity), same as keras to_categorical(np.arange(0, N+1))
         
 
     def get_crystal_features(self,pymatgen_struc:Structure,spacegroup:int)-> np.array:

@@ -98,6 +98,7 @@ class VAE(nn.Module):
         #x = x.permute(0, 2, 1)
         #print(x.shape,x2.shape)
         en0 = F.relu(self.encoder_bn1(self.encoder_conv1(x)))
+        en0 = F.dropout(en0, p=0.5)  # Add dropout after the first convolutional layer
         if self.verbose: print('En0:',en0.shape)     
         en1 = F.relu(self.encoder_bn2(self.encoder_conv2(en0)))
         if self.verbose: print('En1:',en1.shape)
@@ -159,6 +160,7 @@ class VAE(nn.Module):
         dec0 = self.decoder_fc(z)
         if self.verbose: print('Dec0:',dec0.shape)
         dec1 = dec0.view(dec0.size(0), self.last_encoder_layer ,self.map_size)
+        dec1 = F.dropout(dec1, p=0.5)  # Add dropout after the fully connected layer
         if self.verbose: print('Dec1:',dec1.shape)
         dec2 = F.relu(self.decoder_bn1(self.decoder_conv1(dec1)))
         if self.verbose: print('Dec2:',dec2.shape)
@@ -169,6 +171,9 @@ class VAE(nn.Module):
         if self.verbose: print('Dec4:',dec4.shape)
 
         # Separate the atomistic features. 
+
+        #decoded_element = self.element(dec4)
+        # OLD
         decoded_element = F.softmax(self.element(dec4),dim=2)
         if self.verbose: print('Element:',decoded_element.shape)
         decoded_wyckoff_multiplier = self.wyckoff_multiplier(dec4)
@@ -183,8 +188,13 @@ class VAE(nn.Module):
         
         return decoded_element,decoded_wyckoff_multiplier,decoded_frac_coords,decoded_wyckoff_letter, decoded_sg, decoded_lattice,decoded_disordered_site
 
-    def forward(self, x, x2):
+    def forward(self, x, x2,shuffel=True):
         # Encode
+        if shuffel:
+            # shuffel the atomic features along the wyckoff dimension
+            idx = torch.randperm(x.size(1))
+            x = x[:,idx,:].clone()
+        # random 
         z_mean, z_log_var = self.encode(x, x2)
         # Latent space sampling
         z = self.sampling(z_mean, z_log_var)

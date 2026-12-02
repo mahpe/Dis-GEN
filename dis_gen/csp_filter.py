@@ -1,3 +1,4 @@
+import time
 import numpy as np
 import smact
 from smact import element_dictionary
@@ -25,7 +26,7 @@ def structure_validity(crystal, cutoff=0.5):
     else:
         return True
 
-def oxidation_state_validity(struc,two_oxidation_state=True,use_pauling_test=True,verbose=False,pauling_threshold=0.2):
+def oxidation_state_validity(struc,two_oxidation_state=True,use_pauling_test=True,verbose=False,pauling_threshold=0.2,time_limit=None):
     """
     Check if the structure has valid oxidation states based on the smact package.
     Args:
@@ -79,7 +80,7 @@ def oxidation_state_validity(struc,two_oxidation_state=True,use_pauling_test=Tru
     smact_elems = [e[1] for e in space.items()]
     # Get the electronegativities and all possible oxidation states for each element
     electronegs = [e.pauling_eneg for e in smact_elems]
-    ox_combos = [e.oxidation_states_icsd24 for e in smact_elems] # usees icsd24 oxidation states
+    ox_combos = [e.oxidation_states_icsd24 or [] for e in smact_elems] # usees icsd24 oxidation states (smact>=4 gives None if an element has none -> no charge neutral combination)
 
     # Need to make it possible for the elements to have two different oxidation states
     if two_oxidation_state:
@@ -98,12 +99,20 @@ def oxidation_state_validity(struc,two_oxidation_state=True,use_pauling_test=Tru
     compositions = []
     use_pauling_test = True
     # Loop over all possible oxidation states
+    t_start = time.time()
     for ox_states in itertools.product(*ox_combos):
-       
+        # optional cap for structures with many elements (search space grows exponentially):
+        # if the budget is exceeded the structure is counted as NOT charge neutral
+        if time_limit is not None and time.time() - t_start > time_limit:
+            return False
         stoichs = [(c,) for c in count]
         
         # Test for charge balance
-        cn_e, cn_r = smact.neutral_ratios(ox_states, stoichs=stoichs, threshold=threshold)
+        cn_r = smact.neutral_ratios(ox_states, stoichs=stoichs, threshold=threshold)
+        if isinstance(cn_r, tuple):  # smact < 4 returns (is_neutral, ratios)
+            cn_e, cn_r = cn_r
+        else:  # smact >= 4 returns only the list of neutral ratios
+            cn_e = len(cn_r) > 0
         
         # Electronegativity test
         if cn_e:

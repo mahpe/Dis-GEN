@@ -1,5 +1,5 @@
 
-from pymatgen.core import Lattice, Structure
+from pymatgen.core import Lattice
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 from tqdm import tqdm
@@ -17,6 +17,8 @@ from dis_gen.csp_filter import structure_validity,oxidation_state_validity,Symme
 from collections import defaultdict
 import pyxtal as px
 from pyxtal.symmetry import search_cloest_wp, Group
+from sword import get_sword_label
+import os
 
 
 SG_SYM = {spacegroup: Group(spacegroup) for spacegroup in range(1, 231)}
@@ -103,15 +105,15 @@ def decode_samples(z_samples,vae_eval,scaler_Y, device='cpu'):
 
     decode = vae_eval.decode(z_samples)
     element,wyckoff_multiplier,frac_coords,wyckoff_letter, sg, lattice,disordered_site = decode
-    lattice = scaler_Y.inverse_transform(lattice.detach().numpy())
+    lattice = scaler_Y.inverse_transform(lattice.detach().cpu().numpy())
     save_dict = {'abc':np.round(lattice[:, :3],1),
                  'angles':np.round(lattice[:, 3:6],1),
-                 'spacegroup':np.argmax(sg.detach().numpy(),axis=1)+1,
+                 'spacegroup':np.argmax(sg.detach().cpu().numpy(),axis=1)+1,
                 'disordered_site': F.sigmoid(torch.tensor(disordered_site)).cpu().detach().numpy(),
-                'element':element.detach().numpy(),
-                'wyckoff_letter':wyckoff_letter.detach().numpy(),
-                'wyckoff_mult':wyckoff_multiplier.detach().numpy(),
-                'frac_coords':frac_coords.detach().numpy()
+                'element':element.detach().cpu().numpy(),
+                'wyckoff_letter':wyckoff_letter.detach().cpu().numpy(),
+                'wyckoff_mult':wyckoff_multiplier.detach().cpu().numpy(),
+                'frac_coords':frac_coords.detach().cpu().numpy()
                 }
     return save_dict
 
@@ -142,6 +144,107 @@ def align_fractional_coordinates(fractional_coord,wp_site,spg,spg_group):
     closest = sorted(closes, key=lambda x: x[-1])[0]
     return closest[0], closest[1], closest[2]  # Return the closest fractional coordinates, Wyckoff position, and orbit index 
 
+
+def symmetrize_lattice(lattice, crystal_system):
+    """
+    Symmetrize the lattice parameters according to the specified crystal system.
+    Args:
+        lattice (pymatgen.core.Lattice): The input lattice to symmetrize.
+        crystal_system (str): The crystal system to symmetrize to (e.g., 'cubic', 'tetragonal', 'hexagonal', 'trigonal', 'orthorhombic', 'monoclinic', 'rhombohedral', 'triclinic').
+    returns:
+        pymatgen.core.Lattice: The symmetrized lattice.
+    
+    """
+    a, b, c = lattice.abc
+    alpha, beta, gamma = lattice.angles
+
+    crystal_system = crystal_system.lower()
+
+    if crystal_system == "cubic":
+        avg = np.mean([a, b, c])
+        return Lattice.cubic(avg)
+
+    elif crystal_system == "tetragonal":
+        ab = np.mean([a, b])
+        return Lattice.tetragonal(ab, c)
+
+    elif crystal_system == "hexagonal":
+        ab = np.mean([a, b])
+        return Lattice.hexagonal(ab, c)
+        
+    elif crystal_system == "trigonal":
+        abc = np.mean([a, b, c])
+        ang = np.mean([alpha, beta, gamma])
+        return Lattice.rhombohedral(abc, ang)
+
+    elif crystal_system == "orthorhombic":
+        return Lattice.orthorhombic(a, b, c)
+
+    elif crystal_system == "monoclinic":
+        return Lattice.monoclinic(a, b, c, beta)
+
+    elif crystal_system == "rhombohedral":
+        abc = np.mean([a, b, c])
+        ang = np.mean([alpha, beta, gamma])
+        return Lattice.rhombohedral(abc, ang)
+
+    elif crystal_system == "triclinic":
+        return lattice
+
+def symmetrized_structure_to_dict(symm_struct):
+    lattice = symm_struct.lattice
+    spacegroup_init = symm_struct.get_space_group_info()[1]
+    spacegroup_group = SG_SYM[spacegroup_init]
+
+    species = []
+    sites_by_species = defaultdict(list)
+    occupancy = defaultdict(lambda: defaultdict(list))
+    frac_coord = defaultdict(lambda: defaultdict(list))
+
+    wyckoff_sites_list = []
+    frac_coord_list = []
+
+    num_ions = defaultdict(float)
+
+    for equiv_sites, wyckoff in zip(symm_struct.equivalent_sites, symm_struct.wyckoff_symbols):
+        site = equiv_sites[0]
+        mult = int("".join(filter(str.isdigit, wyckoff)))
+
+        for sp, occ in site.species.items():
+            sp_str = str(sp)
+
+            if sp_str not in species:
+                species.append(sp_str)
+
+            if wyckoff not in sites_by_species[sp_str]:
+                sites_by_species[sp_str].append(wyckoff)
+
+            occupancy[sp_str][wyckoff].append(float(occ))
+
+            fc = np.array(site.frac_coords)
+            frac_coord[sp_str][wyckoff].append(fc)
+
+            num_ions[sp_str] += mult * float(occ)
+
+        wyckoff_sites_list.append(wyckoff)
+        frac_coord_list.append(np.array(site.frac_coords))
+
+    return {
+        "spacegroup": symm_struct.spacegroup.int_number,
+        "spacegroup_group": spacegroup_group,
+        "species": species,
+        "sites": [sites_by_species[sp] for sp in species],
+        "numIons": [round(num_ions[sp], 6) for sp in species],
+        "lattice": px.lattice.Lattice(ltype=spacegroup_group.lattice_type,
+                        volume=lattice.volume,
+                        matrix=lattice.matrix
+                        ),
+        "occupancy": occupancy,
+        "frac_coord": frac_coord,
+        "wyckoff_sites_list": wyckoff_sites_list,
+        "frac_coord_list": frac_coord_list,
+        "structure_pymatgen": symm_struct
+        }
 
 def generate_wyckoffgene(data_pkl, max_iter = None,element_acc = 0.01,disorder_acc = 0.1,shift_frac_coord=True,verbose = False):
     """
@@ -176,6 +279,10 @@ def generate_wyckoffgene(data_pkl, max_iter = None,element_acc = 0.01,disorder_a
             beta=data_pkl['angles'][i][1],
             gamma=data_pkl['angles'][i][2]
         )
+
+        # Symmetrize the lattice parameters according to the crystal system of the space group
+        lattice = symmetrize_lattice(lattice, spacegroup_group.lattice_type)
+
         # Check if the lattice is valid
         if any(np.array(lattice.abc) == 0):
             if verbose:
@@ -401,8 +508,202 @@ def get_cif_lines(wyckoffgene_dict):
     return lines
 
 
+def _load_reference_labels(reference, label_column='SWORD_label'):
+    """
+    Get the SWORD labels of one reference as a set.
+    reference can be a path (.pkl, .csv, .parquet), a DataFrame with a label_column column,
+    or a set / list / Series of SWORD labels.
+    """
+    if isinstance(reference, (str, os.PathLike)):
+        path = str(reference)
+        if path.endswith(('.csv', '.csv.gz')):
+            reference = pd.read_csv(path, usecols=[label_column])
+        elif path.endswith('.parquet'):
+            reference = pd.read_parquet(path, columns=[label_column])
+        else:
+            reference = pd.read_pickle(path)
+    if isinstance(reference, pd.DataFrame):
+        reference = reference[label_column]
+    return set(pd.Series(list(reference)).dropna())
+
+
+def _split_references(reference):
+    """
+    Return a dictionary {name: reference} from the reference input of unique_novel_filter.
+    """
+    if isinstance(reference, dict):
+        return dict(reference)
+    if isinstance(reference, (list, tuple)):
+        # A list of plain label strings is one reference, anything else is a list of references
+        is_label_list = all(isinstance(r, str) and not os.path.exists(r) for r in reference)
+        if not is_label_list:
+            names = [os.path.basename(str(r)).split('.')[0] if isinstance(r, (str, os.PathLike)) else f'ref{i}'
+                     for i, r in enumerate(reference)]
+            if len(set(names)) < len(names):
+                names = [f'{name}_{i}' for i, name in enumerate(names)]
+            return dict(zip(names, reference))
+    return {'reference': reference}
+
+
+def unique_novel_filter(all_cifs, cifs_wyckoffgene, reference, unique=True, novel=True,
+                        require_spacegroup_match=False, sword_kwargs=None, label_column='SWORD_label',
+                        verbose=True):
+    """
+    Keep only the unique and/or novel structures from the output of generate_cif_files.
+
+    Every structure is labelled with its SWORD label (symmetry + Wyckoff sequence of ordered
+    and disordered crystals).
+    - Unique: the first structure with a given SWORD label is kept, later duplicates are removed.
+    - Novel: the SWORD label is not found in any of the reference datasets (e.g. ICSD, LeMat-Bulk or MP).
+    Structures that cannot be labelled by SWORD are removed.
+
+    Parameters:
+    all_cifs (list): List of CIF strings, the first output of generate_cif_files.
+    cifs_wyckoffgene (list): List of WyckoffGene dictionaries, the second output of generate_cif_files.
+    reference: The SWORD labels of the known structures to compare with. Can be
+        - a single reference: a path (.pkl, .csv or .parquet), a pd.DataFrame with a label_column column,
+          or a set / list / pd.Series of SWORD labels.
+        - a list of references, e.g. [icsd_path, lemat_path, mp_path], which are named by their file name.
+        - a dictionary of references, e.g. {'ICSD': icsd_path, 'LeMat': lemat_df}, where the keys are the names.
+        With several references, a structure is novel if it is in none of them. The novelty against each
+        reference is also given in the returned DataFrame.
+    unique (bool): If True, remove structures with a SWORD label that already occurred.
+    novel (bool): If True, remove structures with a SWORD label that is in any reference.
+    require_spacegroup_match (bool): If True, also remove structures where the space group in the SWORD
+        label differs from the space group of the generated structure.
+    sword_kwargs (dict): Keyword arguments for sword.get_sword_label, which overrides the defaults
+        (symprec=1e-2, parser_occ_tolerance=2).
+    label_column (str): Name of the SWORD label column in reference DataFrames and files.
+    verbose (bool): If True, print a summary.
+
+    Returns:
+    unique_novel_cifs (list): CIF strings of the structures that were kept.
+    unique_novel_wyckoffgene (list): WyckoffGene dictionaries of the structures that were kept.
+    df (pd.DataFrame): One row per input structure with the columns spacegroup, SWORD_label, is_disordered,
+        is_unique, is_novel (novel against all references), is_novel_<name> (one per reference) and keep.
+    """
+    if len(all_cifs) != len(cifs_wyckoffgene):
+        raise ValueError("all_cifs and cifs_wyckoffgene must have the same length")
+
+    # Reference labels as one set for each reference
+    reference_labels = {name: _load_reference_labels(ref, label_column)
+                        for name, ref in _split_references(reference).items()}
+
+    kwargs = dict(symprec=1e-2, parser_occ_tolerance=2)
+    if sword_kwargs is not None:
+        kwargs.update(sword_kwargs)
+
+    # SWORD label for every structure
+    labels = []
+    for cif_lines in tqdm(all_cifs, desc='SWORD labels'):
+        try:
+            labels.append(get_sword_label(cif_lines, **kwargs))
+        except Exception:
+            labels.append(None)
+
+    df = pd.DataFrame({
+        'spacegroup': [gene['spacegroup'] for gene in cifs_wyckoffgene],
+        'SWORD_label': labels,
+    })
+    df['is_disordered'] = df['SWORD_label'].str.contains(r'\+', regex=True, na=False)
+    df['is_unique'] = df['SWORD_label'].notna() & ~df['SWORD_label'].duplicated(keep='first')
+    for name, labels_ref in reference_labels.items():
+        df[f'is_novel_{name}'] = df['SWORD_label'].notna() & ~df['SWORD_label'].isin(labels_ref)
+    df['is_novel'] = df['SWORD_label'].notna()
+    for name in reference_labels:
+        df['is_novel'] &= df[f'is_novel_{name}']
+
+    keep = df['SWORD_label'].notna()
+    if require_spacegroup_match:
+        sword_sg = df['SWORD_label'].str.extract(r'_(\d+)(?=_(?:[A-Z{]))')[0].astype('Int64')
+        keep &= (sword_sg == df['spacegroup'].astype('Int64')).fillna(False)
+    # Uniqueness is decided among the structures that pass the previous checks
+    if unique:
+        keep &= ~df['SWORD_label'].where(keep).duplicated(keep='first')
+    if novel:
+        keep &= df['is_novel']
+    df['keep'] = keep
+
+    index = np.flatnonzero(df['keep'].to_numpy())
+    unique_novel_cifs = [all_cifs[i] for i in index]
+    unique_novel_wyckoffgene = [cifs_wyckoffgene[i] for i in index]
+
+    if verbose:
+        n = len(all_cifs)
+        n_labelled = int(df['SWORD_label'].notna().sum())
+        print(f"Structures: {n}, SWORD labelled: {n_labelled} ({100*n_labelled/max(n,1):.2f}%)")
+        print(f"Unique: {int(df['is_unique'].sum())} ({100*df['is_unique'].sum()/max(n_labelled,1):.2f}% of labelled)")
+        for name in reference_labels:
+            n_novel = int(df[f'is_novel_{name}'].sum())
+            print(f"Novel against {name}: {n_novel} ({100*n_novel/max(n_labelled,1):.2f}% of labelled)")
+        if len(reference_labels) > 1:
+            print(f"Novel against all references: {int(df['is_novel'].sum())} "
+                  f"({100*df['is_novel'].sum()/max(n_labelled,1):.2f}% of labelled)")
+        print(f"Kept after filter (unique={unique}, novel={novel}): {len(index)} out of {n}, "
+              f"of which {int(df.loc[df['keep'], 'is_disordered'].sum())} disordered")
+
+    return unique_novel_cifs, unique_novel_wyckoffgene, df
+
+
+def generation_table(latent_space, n_samples, sma_int, failed_int, cif_stats, df_un=None):
+    """
+    One row of the evaluation table of generated structures (generation accuracy, SMA, space group,
+    validity, charge neutrality and U.N.), all in percent.
+
+    Parameters:
+    latent_space (str): Name of the row, e.g. 'KDE'.
+    n_samples (int): Number of decoded samples that went into generate_wyckoffgene (max_iter if it was set).
+    sma_int (int): Second output of generate_wyckoffgene.
+    failed_int (int): Third output of generate_wyckoffgene.
+    cif_stats (dict): Third output of generate_cif_files(..., return_stats=True).
+    df_un (pd.DataFrame): Third output of unique_novel_filter. If None, U.N. is NaN.
+
+    Generation accuracy and SMA are the fractions of the n_samples samples. Space group, validity and charge
+    neutrality are the fractions of the structures that were successfully generated (as printed by
+    generate_cif_files). U.N. is the fraction of the SWORD labelled structures that are unique and novel.
+
+    Returns:
+    pd.DataFrame with one row, which can be combined for several latent spaces with pd.concat.
+    """
+    n_cif = cif_stats['n_processed']
+    row = {
+        'Generation accuracy': 100 - failed_int / n_samples * 100,
+        'SMA': 100 - sma_int / n_samples * 100,
+        'Space group': 100 - cif_stats['failed_symmetry'] / n_cif * 100,
+        'Validity': 100 - cif_stats['failed_validity'] / n_cif * 100,
+        'Charge neutrality': 100 - cif_stats['failed_charge'] / n_cif * 100,
+        'U.N.': np.nan,
+    }
+    if df_un is not None:
+        n_labelled = int(df_un['SWORD_label'].notna().sum())
+        n_un = int((df_un['is_unique'] & df_un['is_novel']).sum())
+        row['U.N.'] = n_un / max(n_labelled, 1) * 100
+    return pd.DataFrame(row, index=pd.Index([latent_space], name='Latent space'))
+
+
+def print_generation_table(table, latex=False, logger=None):
+    """
+    Print the table from generation_table (concatenated rows) with percent signs.
+    latex (bool): If True, print the rows in the LaTeX format of the paper table.
+    logger (Logger): If given, the table is also written to the log.
+    """
+    formatted = table.apply(lambda col: col.map(lambda v: '-' if pd.isna(v) else f'{v:.2f}%'))
+    if latex:
+        lines = [' & '.join(['Latent space'] + list(table.columns)) + r' \\']
+        for name, row in formatted.iterrows():
+            lines.append(' & '.join([str(name)] + [v.replace('%', r'\%') for v in row]) + r' \\')
+        text = '\n'.join(lines)
+    else:
+        text = formatted.to_string()
+    print(text)
+    if logger is not None:
+        logger.info('Evaluation table:\n' + text)
+    return text
+
+
 def generate_cif_files(all_wyckoffgenes_list,maxiter=None, validity_check=True,charge_neutral=True,
-                       two_oxidation_state=False,validity_primitive=False,symmetry_analyzer=False, verbose=False):
+                       two_oxidation_state=False,validity_primitive=False,symmetry_analyzer=False, verbose=False,logger=None,
+                       return_stats=False,oxidation_time_limit=None):
     """
     Generate CIF files from a list of WyckoffGene dictionaries.
     Parameters:
@@ -411,12 +712,17 @@ def generate_cif_files(all_wyckoffgenes_list,maxiter=None, validity_check=True,c
     validity_check (bool): If True, check the validity of the structures.
     charge_neutral (bool): If True, check the oxidation state validity.
     two_oxidation_state (bool): If True, allow two oxidation states.
+    oxidation_time_limit (float or None): max seconds per structure for the charge-neutrality search; structures exceeding it count as not charge neutral. None = no limit.
     validity_primitive (bool): If True, use the primitive structure for validity checks.
-    symmetry_analyzer (bool): If True, use pymatgen's symmetry analyzer.
+    symmetry_analyzer (bool): If True, use pymatgen's symmetry analyzer to refine the structure and check space group. Also updates the cif lines to the symmetrized structure.
     verbose (bool): If True, print additional information.
+    logger (Logger): Logger object for logging information.
+    return_stats (bool): If True, also return a dictionary with the number of structures that failed each check
+        (used by generation_table).
     Returns:
     all_cif_lines (list): List of CIF lines for valid structures.
     cif_lines_wyckoffgene (list): List of CIF lines with corresponding WyckoffGene dictionaries.
+    stats (dict): Only if return_stats is True. The number of processed structures and failed checks.
     """
 
     all_cif_lines = []
@@ -430,7 +736,10 @@ def generate_cif_files(all_wyckoffgenes_list,maxiter=None, validity_check=True,c
     struc_valid = True # If they are not chossen as input, they are valid by default
     oxidation_valid = True # If they are not chossen as input, they are valid by default
     if maxiter is not None:
-        print(f"Processing {maxiter} structures out of {len(all_wyckoffgenes_list)}")
+        if logger is not None:
+            logger.info(f"Processing {maxiter} structures out of {len(all_wyckoffgenes_list)}")
+        else:
+            print(f"Processing {maxiter} structures out of {len(all_wyckoffgenes_list)}")
 
     for i in tqdm(range(len(all_wyckoffgenes_list))):
         if maxiter is not None:
@@ -469,6 +778,15 @@ def generate_cif_files(all_wyckoffgenes_list,maxiter=None, validity_check=True,c
             except:
                 sym_count +=1
                 continue
+            # test if the space group is correct after symmetrization
+            if sga.get_space_group_number() != wyckoffgene['spacegroup']:
+                sym_count +=1
+                if verbose:
+                    if logger is not None:
+                        logger.info(f"Symmetry matching failed for structure {i} after symmetrization. Expected space group {wyckoffgene['spacegroup']}, but got {sga.get_space_group_number()}.")
+                    else:
+                        print(f"Symmetry matching failed for structure {i} after symmetrization. Expected space group {wyckoffgene['spacegroup']}, but got {sga.get_space_group_number()}.")
+                continue
         
         if validity_check:
             struc_valid =structure_validity(structure)
@@ -476,7 +794,7 @@ def generate_cif_files(all_wyckoffgenes_list,maxiter=None, validity_check=True,c
                 validity_count += 1
         
         if charge_neutral:   
-            oxidation_valid = oxidation_state_validity(wyckoffgene['structure_pymatgen'],two_oxidation_state=two_oxidation_state,verbose=verbose) # pymatgen gets the composition correctly
+            oxidation_valid = oxidation_state_validity(wyckoffgene['structure_pymatgen'],two_oxidation_state=two_oxidation_state,verbose=verbose,time_limit=oxidation_time_limit) # pymatgen gets the composition correctly
             if not oxidation_valid:
                 oxidation_state_count += 1
     
@@ -486,28 +804,67 @@ def generate_cif_files(all_wyckoffgenes_list,maxiter=None, validity_check=True,c
         if not oxidation_valid:
             continue
 
-        # Add the structure to the list
-        all_cif_lines.append(cif_lines)
-        cif_lines_wyckoffgene.append(wyckoffgene)
+        # The symmetrized structure will update the cif lines:
+        if symmetry_analyzer:
+            new_wyckoffgene = symmetrized_structure_to_dict(structure)
+            new_cif_lines = get_cif_lines(new_wyckoffgene)
+            
+            # Add the structure to the list
+            all_cif_lines.append(new_cif_lines)
+            cif_lines_wyckoffgene.append(new_wyckoffgene)
+        else:            
+            # Add the structure to the list
+            all_cif_lines.append(cif_lines)
+            cif_lines_wyckoffgene.append(wyckoffgene)
 
     if maxiter is not None:
         print(f'Failed to parse {failed_count} structures out of {maxiter} Procentage: {100-failed_count/maxiter*100:.2f}%')
+        if logger is not None:
+            logger.info(f'Failed to parse {failed_count} structures out of {maxiter} Procentage: {100-failed_count/maxiter*100:.2f}%')
         if symmetry_analyzer:
             print(f'Pymatgen Symmetry failed for {sym_count+failed_count} structures out of {maxiter} Procentage: {100-(sym_count+failed_count)/maxiter*100:.2f}%')
+            if logger is not None:
+                logger.info(f'Pymatgen Symmetry failed for {sym_count+failed_count} structures out of {maxiter} Procentage: {100-(sym_count+failed_count)/maxiter*100:.2f}%')
         if validity_check:
             print(f'Validity check failed for {validity_count+failed_count} structures out of {maxiter} Procentage: {100-(validity_count+failed_count)/maxiter*100:.2f}%')
+            if logger is not None:
+                logger.info(f'Validity check failed for {validity_count+failed_count} structures out of {maxiter} Procentage: {100-(validity_count+failed_count)/maxiter*100:.2f}%')
         if charge_neutral:
             print(f'Oxidation state check failed for {oxidation_state_count+failed_count} structures out of {maxiter} Procentage: {100-(oxidation_state_count+failed_count)/maxiter*100:.2f}%')
+            if logger is not None:
+                logger.info(f'Oxidation state check failed for {oxidation_state_count+failed_count} structures out of {maxiter} Procentage: {100-(oxidation_state_count+failed_count)/maxiter*100:.2f}%')
         print(f'Total valid structures: {len(all_cif_lines)} out of {maxiter} Procentage: {100-len(all_cif_lines)/maxiter*100:.2f}%')
+        if logger is not None:
+            logger.info(f'Total valid structures: {len(all_cif_lines)} out of {maxiter} Procentage: {100-len(all_cif_lines)/maxiter*100:.2f}%')
     else:
         print(f"Failed to parse {failed_count} structures out of {len(all_wyckoffgenes_list)} Procentage: {100-failed_count/len(all_wyckoffgenes_list)*100:.2f}%")
+        if logger is not None:
+            logger.info(f"Failed to parse {failed_count} structures out of {len(all_wyckoffgenes_list)} Procentage: {100-failed_count/len(all_wyckoffgenes_list)*100:.2f}%")
+        
+        
         if symmetry_analyzer:
             print(f"Pymatgen Symmetry failed for {sym_count+failed_count} structures out of {len(all_wyckoffgenes_list)} Procentage: {100-(sym_count+failed_count)/len(all_wyckoffgenes_list)*100:.2f}%")
+            if logger is not None:
+                logger.info(f"Pymatgen Symmetry failed for {sym_count+failed_count} structures out of {len(all_wyckoffgenes_list)} Procentage: {100-(sym_count+failed_count)/len(all_wyckoffgenes_list)*100:.2f}%")
         if validity_check:
             print(f"Validity check failed for {validity_count+failed_count} structures out of {len(all_wyckoffgenes_list)} Procentage: {100-(validity_count+failed_count)/len(all_wyckoffgenes_list)*100:.2f}%")
+            if logger is not None:
+                logger.info(f"Validity check failed for {validity_count+failed_count} structures out of {len(all_wyckoffgenes_list)} Procentage: {100-(validity_count+failed_count)/len(all_wyckoffgenes_list)*100:.2f}%")
         if charge_neutral:
             print(f"Oxidation state check failed for {oxidation_state_count+failed_count} structures out of {len(all_wyckoffgenes_list)} Procentage: {100-(oxidation_state_count+failed_count)/len(all_wyckoffgenes_list)*100:.2f}%")
+            if logger is not None:
+                logger.info(f"Oxidation state check failed for {oxidation_state_count+failed_count} structures out of {len(all_wyckoffgenes_list)} Procentage: {100-(oxidation_state_count+failed_count)/len(all_wyckoffgenes_list)*100:.2f}%")
         print(f"Total valid structures: {len(all_cif_lines)} out of {len(all_wyckoffgenes_list)} Procentage: {100-len(all_cif_lines)/len(all_wyckoffgenes_list)*100:.2f}%")
-
+        if logger is not None:
+            logger.info(f"Total valid structures: {len(all_cif_lines)} out of {len(all_wyckoffgenes_list)} Procentage: {100-len(all_cif_lines)/len(all_wyckoffgenes_list)*100:.2f}%")
+    if return_stats:
+        n_processed = len(all_wyckoffgenes_list) if maxiter is None else min(maxiter, len(all_wyckoffgenes_list))
+        stats = {'n_processed': n_processed,
+                 'failed_parse': failed_count,
+                 'failed_symmetry': sym_count + failed_count,
+                 'failed_validity': validity_count + failed_count,
+                 'failed_charge': oxidation_state_count + failed_count,
+                 'n_valid': len(all_cif_lines)}
+        return all_cif_lines, cif_lines_wyckoffgene, stats
     return all_cif_lines, cif_lines_wyckoffgene
 

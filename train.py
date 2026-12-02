@@ -24,7 +24,7 @@ from dis_gen.model import CrystalDataset, VAE
 from dis_gen.loss_function import vae_loss_function
 from dis_gen.utils import split_data
 # Define function to get arguments
-def get_arguments(arg_list=None):
+def get_arguments(arg_list=None, explicit_only=False):
     parser = argparse.ArgumentParser(
         description="Train graph convolution network", fromfile_prefix_chars="+"
     )
@@ -67,6 +67,12 @@ def get_arguments(arg_list=None):
         type=float,
         default=0.001,
         help="Learning rate for the optimizer. Default is 0.001.",
+    )
+    parser.add_argument(
+        "--weight_decay",
+        type=float,
+        default=3e-5,
+        help="L2 regularization strength for Adam. Default is 3e-5.",
     )
     parser.add_argument(
         "--test_size",
@@ -124,7 +130,7 @@ def get_arguments(arg_list=None):
         "--config_file",
         type=str,
         default='config.toml',
-        help="Path to the configuration file (TOML format). If provided, will override command line arguments.",
+        help="Path to the configuration file (TOML format). Its values are used for all options that are not given explicitly on the command line (command line arguments take precedence).",
     )
     parser.add_argument(
         "--verbose",
@@ -132,9 +138,20 @@ def get_arguments(arg_list=None):
         help="Enable verbose in training. Default is False.",
         default=False,
     )
+    parser.add_argument(
+        "--patience",
+        type=int,
+        default=150,
+        help="Number of validation checks without improvement before early stopping. Default is 10.",
+    )
 
+    if explicit_only:
+        # return only the options that were given explicitly on the command line (no defaults)
+        for action in parser._actions:
+            action.default = argparse.SUPPRESS
+        return vars(parser.parse_args(arg_list))
     return parser.parse_args(arg_list)
-def update_namespace(ns:argparse.Namespace, d:dict) -> None:
+def update_namespace(ns:argparse.Namespace, d:dict, skip=()) -> None:
     """
 
     Update the namespace with the dictionary.
@@ -142,25 +159,31 @@ def update_namespace(ns:argparse.Namespace, d:dict) -> None:
     Args:
         ns: The namespace to update
         d: The dictionary to update the namespace with
+        skip: Keys that are not updated (e.g. options given explicitly on the command line)
     
     """
     for k, v in d.items():
-        
+        if k in skip:
+            continue
         ns.__dict__[k] = v
 def main():
     # Load argument Namespace
     args = get_arguments()
+    explicit = get_arguments(explicit_only=True)  # options given on the command line take precedence over config_file
 
     # Load configuration file if provided
     if args.config_file:
         with open(args.config_file, 'r') as f:
             config = toml.load(f)
         # Update args with config values
-        update_namespace(args, config)
+        update_namespace(args, config, skip=explicit)
 
     # Ensure output directory exists
     if not os.path.exists(args.output_dir):
         os.makedirs(args.output_dir)
+    # Save the arguments to a JSON file for future reference
+    with open(os.path.join(args.output_dir, 'config.toml'), 'w') as f:
+        toml.dump(vars(args), f)
     # Set random seed for reproducibility
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -193,25 +216,29 @@ def main():
     Y = np.load(args.dataset_crystal, allow_pickle=True)
     if X.shape[0] != Y.shape[0]:
         raise ValueError("The number of samples in atomic and crystal datasets must match.")
-    
-    logging.info("Loaded datasets with %d samples.", X.shape[0])
-    logging.info("Atomic dataset shape: %s, Crystal dataset shape: %s", X.shape, Y.shape)
-   
+       
     # Setup scaler for Y
     scaler_Y = StandardScaler()
     Y_scaled = Y.copy()
     Y_scaled[:,:6] = scaler_Y.fit_transform(Y[:,:6])
     # Set X and Y to torch tensors
     Y = Y_scaled
-    
+
+    length = 10000
+    #X = X[:length,:,:]
+    #Y = Y[:length,:]
+
+    logging.info("Loaded datasets with %d samples.", X.shape[0])
+    logging.info("Atomic dataset shape: %s, Crystal dataset shape: %s", X.shape, Y.shape)
+
     dataset = CrystalDataset(X, Y)
     logging.info("Dataset created with %d samples.", len(dataset))
     # Split the dataset into training, validation, and test sets
     datasplits = split_data(dataset, args)
 
-    logging.info("Train:", datasplits['train'].dataset.X.shape, datasplits['train'].dataset.Y.shape,)
-    logging.info("Validation:", datasplits['val'].dataset.X.shape, datasplits['val'].dataset.Y.shape)
-    logging.info("Test:", datasplits['test'].dataset.X.shape, datasplits['test'].dataset.Y.shape)
+    logging.info("Train: %s %s", datasplits['train'].dataset.X.shape, datasplits['train'].dataset.Y.shape)
+    logging.info("Validation: %s %s", datasplits['val'].dataset.X.shape, datasplits['val'].dataset.Y.shape)
+    logging.info("Test: %s %s", datasplits['test'].dataset.X.shape, datasplits['test'].dataset.Y.shape)
 
     # Initialize the VAE
     feature_dim = datasplits['train'].dataset.X.shape[2]
@@ -234,7 +261,7 @@ def main():
 
     vae.to(device)
 
-    optimizer = Adam(vae.parameters(), lr=args.learning_rate)
+    optimizer = Adam(vae.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
 
     coeffs = args.loss_weights 
     default_coeffs = {'kl': 1.0, # 1
@@ -274,6 +301,7 @@ def main():
     val_loss_dict['epoch'] = []
 
     best_val_loss = np.inf
+    epochs_without_improvement = 0
 
     # Setup the batch size and shuffle the datasets
     for key, items in datasplits.items():
@@ -295,7 +323,7 @@ def main():
             out = vae(x_batch, y_batch)
             
             # Compute loss
-            loss = vae_loss_function(out, x_batch, y_batch, coeffs)
+            loss = vae_loss_function(out, x_batch, y_batch, coeffs,verbose=True)
             # Backward pass
             loss['total'].backward()
             optimizer.step()
@@ -309,10 +337,12 @@ def main():
                 for key in loss:
                     train_running_loss[key] += loss[key]
 
-        logging.info(f"Epoch {epoch + 1}/{args.epochs}: Train Loss: {train_loss / len(datasplits['train'])}")
-        
+        logging.info(f"Epoch {epoch + 1}/{args.epochs}:")
+        logging.info(f"Train Loss:")
         # Save the train loss for each component of the loss as a mean over the batches
         for key in train_running_loss:
+            # Print all losses
+            logging.info(f"{key}: {train_running_loss[key].item()/len(datasplits['train'])}")
             if key not in train_loss_dict:
                 train_loss_dict[key] = [train_running_loss[key].item() / len(datasplits['train'])]
             else:
@@ -340,7 +370,7 @@ def main():
                         for key in loss_val:
                             val_running_loss[key] += loss_val[key]
             # Log epoch results
-            logging.info('---------------------------------')
+            logging.info(f"")
             logging.info(f"Validation Loss:")
             
             for key in val_running_loss:
@@ -353,10 +383,13 @@ def main():
                     val_loss_dict[key].append(val_running_loss[key].item()/len(datasplits['val']))
             val_loss_dict['epoch'].append(epoch)
 
+            current_val_loss = val_running_loss['total'].item() / len(datasplits['val'])
+
 
             # Save the model if the validation loss is the best
-            if val_running_loss['total'] < best_val_loss:
-                best_val_loss = val_running_loss['total']
+            if current_val_loss < best_val_loss:
+                best_val_loss = current_val_loss
+                epochs_without_improvement = 0
                 torch.save({"model": vae.state_dict(),
                             "optimizer": optimizer.state_dict(),
                             "coeffs": coeffs,
@@ -369,7 +402,15 @@ def main():
                             },      
                             f'{args.output_dir}/best_vae_model.pth')
                 print('Model saved')
-
+            else:
+                epochs_without_improvement += 1
+                if epochs_without_improvement >= args.patience:
+                    logging.info(
+                        "Early stopping triggered after %d validation checks without improvement.",
+                        epochs_without_improvement,
+                    )
+                    break
+        logging.info('---------------------------------')
     ###### Plot the losses ##############################################
     torch.save({"model": vae.state_dict(),
                             "optimizer": optimizer.state_dict(),
